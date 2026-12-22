@@ -16,7 +16,8 @@
 | `--show-set` 排序绕道 `float()` | 大分数会 `OverflowError` | 直接按 `Fraction` 排序 |
 | 0 作乘方底数 | — | 0 的正次幂照常登记；`0^0` 与 0 的负幂拒绝 |
 | 非 UTF-8 控制台直接崩溃 | 英文 Windows（cp1252/cp437）下 `python lambda2.py 11` 抛 `UnicodeEncodeError: 'charmap' codec can't encode character '\u03bb'` —— 数算对了，崩在打印 `λ₂` 上；`bench/` 两个脚本同理 | 入口统一把 stdout/stderr 强制成 UTF-8（`errors="replace"`），并加了两条真子进程回归（`PYTHONIOENCODING=ascii/cp1252`），CI 的 Windows 任务正是靠这个才绿 |
-| CI 里 Python 3.9 装不上 | `ubuntu-latest` 已是 Ubuntu 26.04，setup-python 报 “version '3.9' ... not found” | 3.9 钉到 `ubuntu-22.04`，其余版本用最新镜像；矩阵改为显式 `include`，顺便把 9 个任务压到 6 个 |
+| CI 里 Python 3.9 装不上 | `ubuntu-latest` 已是 Ubuntu 26.04，setup-python 报 “version '3.9' ... not found” | 3.9 钉到 `ubuntu-22.04`，其余版本用最新镜像；矩阵改为显式 `include` |
+| CI 的 macOS 任务永远排队 | Free 计划基本拿不到 macOS runner，任务长时间 pending | 去掉 macOS：本项目是纯标准库单文件，macOS 与 Linux 代码路径无差异；现在跑 ubuntu×3 + windows×2 + n=8 深度回归 |
 
 ### 性能
 
