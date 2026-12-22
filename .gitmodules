@@ -1,0 +1,3 @@
+[submodule "vendor/numextend"]
+	path = vendor/numextend
+	url = https://github.com/MarchBeta2087/numextend

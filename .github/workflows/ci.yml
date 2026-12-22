@@ -62,3 +62,40 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: 基准摘要
         run: python bench/bench.py --max-n 9 --modes default,keep-all --reference --ref-max-n 9
+
+  c-build:
+    name: C 版 ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "MSVC", os: windows-latest, generator: "Visual Studio 17 2022"}
+          - {name: "gcc", os: ubuntu-latest, generator: "Unix Makefiles"}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive   # vendor/numextend
+      - name: 配置
+        run: cmake -S c -B build-c -G "${{ matrix.generator }}"
+      - name: 构建
+        run: cmake --build build-c --config Release -j
+      - name: 测试（单元 + 反向解析 + fuzz + 缓存）
+        run: ctest --test-dir build-c -C Release --output-on-failure
+
+  c-diff:
+    name: C↔Python 逐字节差分
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: 构建 C 版
+        run: |
+          cmake -S c -B build-c
+          cmake --build build-c -j
+      - name: 差分对拍（show-set n≤7 / keep-all / exact / CLI 全场景）
+        run: python c/tests/difftest.py --exe build-c/lambda2c 7
