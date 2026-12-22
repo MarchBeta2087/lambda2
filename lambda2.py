@@ -35,10 +35,12 @@ lambda2.py —— λ₂(x)：用 +、−、×、÷、乘方 以及数字拼接�
   python3 lambda2.py 11                  # 单个数（支持 3/2、-5/4、-7、0.125）
   python3 lambda2.py 0 30                # 打印区间表
   python3 lambda2.py --max-n 10 100      # 加大搜索深度
+  python3 lambda2.py --jobs 16 --max-n 11 100   # 多进程（结果与单线程一致）
   python3 lambda2.py --exact 2097152     # 放开 limit/exp-max，只留位长护栏
   python3 lambda2.py --show-set 3        # 列出 λ₂ 恰好为 3 的所有数
   python3 lambda2.py --json 2222222      # 机器可读输出
   python3 lambda2.py --self-verify       # 枚举后逐值复核求值与 2 的个数
+  LAMBDA2_PROFILE=1 python3 lambda2.py --max-n 11 --jobs 16  # 看每层阶段分解
 
 许可证：MIT（见 LICENSE 文件）。
 """
@@ -59,6 +61,12 @@ from fractions import Fraction
 
 VERSION = "1.1.0"
 CACHE_FORMAT = "2"      # 层结构新增 fronts；旧缓存自动作废，不会读到半套数据
+# 每层切成约这么多块：与 --jobs 无关，于是任务顺序、字典插入顺序、
+# 节点 id 分配都只取决于问题本身 —— 单线程与多进程得到逐字节一致的结果，
+# 也因此不需要为了“规范化顺序”再给百万级 Fraction 排序。
+CHUNKS_PER_SPLIT = 64
+# 环境变量开关：LAMBDA2_PROFILE=1 时打印每层「并行 / 合并 / 排序 / 落表」耗时分解
+PROFILING = os.environ.get("LAMBDA2_PROFILE") == "1"
 # 缓存头部的 sha256 摘要长度。用 .digest()（原始 32 字节）而不是
 # .hexdigest()（64 个字符）：切片与写入必须严格对齐，否则缓存永远读不回来。
 DIGEST_BYTES = 32
@@ -220,6 +228,196 @@ class NodePool:
 
 
 # ---------------------------------------------------------------------------
+# 分块枚举：单线程与进程池共用同一份代码
+# ---------------------------------------------------------------------------
+
+C_ADD, C_MUL, C_SUB, C_DIV, C_POW = (OP_CODE['+'], OP_CODE['*'], OP_CODE['-'],
+                                     OP_CODE['/'], OP_CODE['^'])
+
+
+def _warmup(payload):
+    """进程池握手任务：跑通一次才认定池可用（受限环境里 Pipe() 会直接抛错）。"""
+    return payload
+P_ADD = OP_PREC[C_ADD]
+P_MUL = OP_PREC[C_MUL]
+P_SUB = OP_PREC[C_SUB]
+P_DIV = OP_PREC[C_DIV]
+P_POW = OP_PREC[C_POW]
+
+
+def _better(tr, other):
+    """tr 是否优于 other：先比长度，再比根优先级（高者父层少括号），最后比结构。
+
+    这是一个【全序】，关键就在于它不依赖“谁先到”：同层内怎么切块、几个进程跑、
+    以什么顺序回收，都得到同一棵树 —— `--jobs` 前后结果逐字节一致靠的就是它。
+    写成逐项短路而不是比较键元组，是为了不在热路径上分配元组。
+    """
+    if tr[3] != other[3]:
+        return tr[3] < other[3]
+    p = OP_PREC[tr[0]]
+    q = OP_PREC[other[0]]
+    if p != q:
+        return p > q
+    if tr[0] != other[0]:
+        return tr[0] < other[0]
+    if tr[1] != other[1]:
+        return tr[1] < other[1]
+    return tr[2] < other[2]
+
+
+def _offer_alt(rec, tr, t):
+    """把 tr 记入阈值 t（2 或 3）的备选槽；记录形如 [最短, ≥2 备选, ≥3 备选]。"""
+    if tr is rec[0] or tr == rec[0]:
+        return                          # 最短式自己满足阈值，无需备选
+    slot = t - 1                        # 阈值 2 -> 下标 1，阈值 3 -> 下标 2
+    cur = rec[slot]
+    if cur is None:
+        if tr[3] <= rec[0][3] + 1:      # 赢不了“最短式 + 一对括号”就别占地方
+            rec[slot] = tr
+    elif _better(tr, cur):
+        rec[slot] = tr
+
+
+def _offer_rec(rec, tr):
+    """把候选式合入已存在的记录 [最短, ≥2 备选, ≥3 备选]（省掉一次字典定位）。"""
+    best = rec[0]
+    if tr is best or tr == best:
+        return
+    if tr[3] > best[3] + 1:
+        return                          # 既当不上最短，也当不上免括号的备选
+    if _better(tr, best):
+        rec[0] = tr
+        old_p = OP_PREC[best[0]]
+        if old_p >= 2:
+            # 退位的旧最短常常是某个阈值类里唯一的候选，不记下来父层就要多一对括号
+            _offer_alt(rec, best, 2)
+            if old_p >= 3:
+                _offer_alt(rec, best, 3)
+    p = OP_PREC[tr[0]]
+    if p >= 2:
+        _offer_alt(rec, tr, 2)
+        if p >= 3:
+            _offer_alt(rec, tr, 3)
+
+
+def _offer(store, v, tr):
+    """把候选式 tr=(类型码, 左节点, 右节点, 渲染长度) 记入 {值: [最短, ≥2 备选, ≥3 备选]}。"""
+    rec = store.get(v)
+    if rec is None:
+        store[v] = [tr, None, None]
+        return
+    _offer_rec(rec, tr)
+
+
+def _combine_chunk(task):
+    """枚举 A × B 的一个切片，返回 (块内择优表, 护栏跳过计数)。
+
+    模块级函数，所以能被进程池 pickle。`--limit` / `--max-bits` 在这里过滤掉，
+    免得把注定丢弃的值跨进程搬回去；“更小层已表示”的判断留在父进程
+    （seen 集合有百万级，不值得每个任务复制一份）。
+    """
+    A, B, same, lim, vbits, exp_cap, pow_bits = task
+    store: dict = {}
+    n_lim = n_bits = n_exp = n_pow = 0
+    offer = _offer
+
+    def ok(v):
+        nonlocal n_lim, n_bits
+        if lim is not None and abs(v) > lim:
+            n_lim += 1
+            return False
+        if vbits is not None and (v.numerator.bit_length() > vbits
+                                  or v.denominator.bit_length() > vbits):
+            n_bits += 1
+            return False
+        return True
+
+    for a, ta, lp, ll, an2, al2, an3, al3 in A:
+        # a 作为左孩子，在阈值 2 / 3 / 4 下的最优形态（节点 + 含括号长度）
+        if lp >= 2:
+            a2n, a2l = ta, ll
+        elif an2 >= 0 and al2 < ll + 2:
+            a2n, a2l = an2, al2
+        else:
+            a2n, a2l = ta, ll + 2
+        if lp >= 3:
+            a3n, a3l = ta, ll
+        elif an3 >= 0 and al3 < ll + 2:
+            a3n, a3l = an3, al3
+        else:
+            a3n, a3l = ta, ll + 2
+        a4n, a4l = (ta, ll) if lp == ATOM else (ta, ll + 2)
+        for b, tb, rp, rl, bn2, bl2, bn3, bl3 in B:
+            if rp >= 2:
+                b2n, b2l = tb, rl
+            elif bn2 >= 0 and bl2 < rl + 2:
+                b2n, b2l = bn2, bl2
+            else:
+                b2n, b2l = tb, rl + 2
+            if rp >= 3:
+                b3n, b3l = tb, rl
+            elif bn3 >= 0 and bl3 < rl + 2:
+                b3n, b3l = bn3, bl3
+            else:
+                b3n, b3l = tb, rl + 2
+            b4n, b4l = (tb, rl) if rp == ATOM else (tb, rl + 2)
+            # 左阈值：+/- 为 1（恒免括号），*/ 为 2，^ 为 4（只有叶子免括号）
+            # 右阈值：+/- 为 2，*/^ 为 3（^ 右结合，同优先级免括号）
+            s = a + b
+            if ok(s):
+                lf = ll + b2l + 1
+                lr = rl + a2l + 1
+                offer(store, s, (C_ADD, ta, b2n, lf) if lf <= lr else (C_ADD, tb, a2n, lr))
+            s = a * b
+            if ok(s):
+                lf = a2l + b3l + 1
+                lr = b2l + a3l + 1
+                offer(store, s, (C_MUL, a2n, b3n, lf) if lf <= lr else (C_MUL, b2n, a3n, lr))
+            s = a - b
+            if ok(s):
+                offer(store, s, (C_SUB, ta, b2n, ll + b2l + 1))
+            if b != 0:
+                s = a / b
+                if ok(s):
+                    offer(store, s, (C_DIV, a2n, b3n, a2l + b3l + 1))
+            if b.denominator == 1:
+                e = b.numerator
+                if exp_cap is not None and (e > exp_cap or -e > exp_cap):
+                    n_exp += 1
+                elif a != 0 or e > 0:            # 0^0 与 0 的负幂无定义
+                    ae = e if e > 0 else -e
+                    if (a.numerator.bit_length() * ae > pow_bits
+                            or a.denominator.bit_length() * ae > pow_bits):
+                        n_pow += 1
+                    else:
+                        s = a ** e
+                        if ok(s):
+                            offer(store, s, (C_POW, a4n, b3n, a4l + b3l + 1))
+            if not same:
+                s = b - a
+                if ok(s):
+                    offer(store, s, (C_SUB, tb, a2n, rl + a2l + 1))
+                if a != 0:
+                    s = b / a
+                    if ok(s):
+                        offer(store, s, (C_DIV, b2n, a3n, b2l + a3l + 1))
+                if a.denominator == 1:
+                    e = a.numerator
+                    if exp_cap is not None and (e > exp_cap or -e > exp_cap):
+                        n_exp += 1
+                    elif b != 0 or e > 0:
+                        ae = e if e > 0 else -e
+                        if (b.numerator.bit_length() * ae > pow_bits
+                                or b.denominator.bit_length() * ae > pow_bits):
+                            n_pow += 1
+                        else:
+                            s = b ** e
+                            if ok(s):
+                                offer(store, s, (C_POW, b4n, a3n, b4l + a3l + 1))
+    return store, (n_lim, n_exp, n_pow, n_bits)
+
+
+# ---------------------------------------------------------------------------
 # 枚举核心
 # ---------------------------------------------------------------------------
 
@@ -237,11 +435,17 @@ class Solver:
                  exp_max: int = 20, use_cache: bool = True,
                  exact: bool = False, max_bits: int | None = None,
                  keep_all: bool = False, quiet: bool = False,
-                 cache_dir: str | None = None, auto_build: bool = True):
+                 cache_dir: str | None = None, auto_build: bool = True,
+                 jobs: int = 1):
         max_n = int(max_n)
         if max_n < 1:
             raise ValueError("max_n 至少为 1")
         self.max_n = max_n
+        self.jobs = max(1, int(jobs))
+        self._pool_obj = None
+        self._pool_failed = False
+        #: 建池后等待握手成功的上限秒数
+        self.pool_startup_timeout = 120.0
         self.exact = bool(exact)
         self.keep_all = bool(keep_all)
         self.quiet = bool(quiet)
@@ -479,173 +683,130 @@ class Solver:
     def _build_layer(self, n: int) -> None:
         pool = self.pool
         add_node = pool.add_node
-        plen = pool.length
-        skips = self.skips
         keep_all = self.keep_all
         seen = self.seen
-        lim = self.val_limit
-        vbits = self.value_bits
-        exp_cap = self.exp_max
-        pow_bits = self.pow_bits
-        C_ADD, C_MUL, C_SUB, C_DIV, C_POW = (OP_CODE['+'], OP_CODE['*'],
-                                             OP_CODE['-'], OP_CODE['/'],
-                                             OP_CODE['^'])
-        layer: dict = {}
-        lay_get = layer.get
-        fronts: dict = {}
-        fr_get = fronts.get
-        pprec = pool.prec
-
-        def note_alt(v, nid, c):
-            """把 nid 记为该值在阈值 2 / 3 下的更优备选（若确实更短）。"""
-            best = lay_get(v)
-            if best == nid:
-                return                  # 它自己就是最短式，父层的阈值判断会先命中它
-            if best is not None and plen[nid] >= plen[best] + 2:
-                return                  # 赢不了“最短式 + 一对括号”，留着只是占地方
-            f = fr_get(v)
-            if f is None:
-                f = [-1, -1]
-                fronts[v] = f
-            if c >= 2:
-                cur = f[0]
-                if cur < 0 or plen[nid] < plen[cur] or (plen[nid] == plen[cur] and c > pprec[cur]):
-                    f[0] = nid
-            if c >= 3:
-                cur = f[1]
-                if cur < 0 or plen[nid] < plen[cur] or (plen[nid] == plen[cur] and c > pprec[cur]):
-                    f[1] = nid
-            if f[0] < 0 and f[1] < 0:
-                fronts.pop(v, None)
-
-        def consider(v, code, x, y, ln):
-            """登记候选式：竞争“最短展示式”，并顺带维护父层要用的阈值备选。"""
-            cur = lay_get(v)
-            c = OP_PREC[code]
-            if cur is not None:
-                lcur = plen[cur]
-                if ln > lcur + 1:
-                    return              # 既当不上最短，也当不上免括号的备选
-                wins = ln < lcur or (ln == lcur and c > pprec[cur])
-                if not wins and c < 2:
-                    return              # 低优先级候选只竞争最短位
-                nid = add_node(code, x, y)
-                if wins:
-                    cold = pprec[cur]
-                    layer[v] = nid      # 等长时优先根优先级高者（父层少括号）
-                    if cold >= 2:
-                        # 退位的旧最短往往是某个阈值类里唯一/最优的候选：
-                        # 例 值 10 在 n=4 先有 (22-2)/2（8 字符，根 '/'），
-                        # 后被 2+2*2^2（7 字符，根 '-'）挤下——若不记下前者，
-                        # 父层就只能给 7 字符那棵加括号，反而更长。
-                        note_alt(v, cur, cold)
-                if c >= 2:
-                    note_alt(v, nid, c)
-                return
-            if not keep_all and v in seen:
-                return                      # 更小层已表示 → 对任何 λ₂ 都无影响
-            if lim is not None and abs(v) > lim:
-                skips["limit"] += 1
-                return
-            if vbits is not None:
-                if (v.numerator.bit_length() > vbits
-                        or v.denominator.bit_length() > vbits):
-                    skips["bits"] += 1
-                    return
-            layer[v] = nid = add_node(code, x, y)
-            if c >= 2:
-                note_alt(v, nid, c)
-
-        def try_pow(base, expo, bnode, enode, bl, el):
-            """沿用 v1.0.0 的护栏：指数为整数、位长预估不超限、底数非 0。"""
-            if expo.denominator != 1:
-                return
-            e = expo.numerator
-            if exp_cap is not None and (e > exp_cap or -e > exp_cap):
-                skips["exp"] += 1
-                return
-            if base == 0 and e <= 0:
-                return                      # 0^0 与 0 的负幂无定义；0 的正次幂仍是 0，照常登记
-            ae = e if e > 0 else -e
-            if (base.numerator.bit_length() * ae > pow_bits
-                    or base.denominator.bit_length() * ae > pow_bits):
-                skips["pow"] += 1
-                return
-            consider(base ** e, C_POW, bnode, enode, bl + el + 1)
+        skips = self.skips
+        cfg = (self.val_limit, self.value_bits, self.exp_max, self.pow_bits)
+        prof = PROFILING
 
         # 1) 拼接字面量：n 个 2 连写。它是合法叶子且位数被 n 卡死，
         #    因此【不受 --limit 约束】（v1.0.0 在这里漏掉了 λ₂(2222222)=7）。
         lit = pool.add_leaf('2' * n)
         lit_val = Fraction(int('2' * n))
-        if keep_all or lit_val not in seen:
-            layer[lit_val] = lit
 
-        # 2) 二叉拆分 i + j（只取 i ≤ j；非交换运算在循环内补齐反向）
+        # 2) 二叉拆分 i + j，切成 (split, B 片段) 任务。单线程与 --jobs 走同一个
+        #    _combine_chunk：分块 + 全序比较（_better）合并不改变结果，
+        #    只是换几个核去算。
+        tasks = []
         for i in range(1, n // 2 + 1):
             j = n - i
-            same = (i == j)
             A = self._packed(i)
             B = self._packed(j)
-            for a, ta, lp, ll, an2, al2, an3, al3 in A:
-                # a 作为“左孩子”在阈值 2 / 3 / 4 下的最优形态（节点 + 含括号长度）
-                if lp >= 2:
-                    a2n, a2l = ta, ll
-                elif an2 >= 0 and al2 < ll + 2:
-                    a2n, a2l = an2, al2
-                else:
-                    a2n, a2l = ta, ll + 2
-                if lp >= 3:
-                    a3n, a3l = ta, ll
-                elif an3 >= 0 and al3 < ll + 2:
-                    a3n, a3l = an3, al3
-                else:
-                    a3n, a3l = ta, ll + 2
-                a4n, a4l = (ta, ll) if lp == ATOM else (ta, ll + 2)
-                for b, tb, rp, rl, bn2, bl2, bn3, bl3 in B:
-                    # b 作为“右孩子”的阈值 2 / 3 / 4
-                    if rp >= 2:
-                        b2n, b2l = tb, rl
-                    elif bn2 >= 0 and bl2 < rl + 2:
-                        b2n, b2l = bn2, bl2
-                    else:
-                        b2n, b2l = tb, rl + 2
-                    if rp >= 3:
-                        b3n, b3l = tb, rl
-                    elif bn3 >= 0 and bl3 < rl + 2:
-                        b3n, b3l = bn3, bl3
-                    else:
-                        b3n, b3l = tb, rl + 2
-                    b4n, b4l = (tb, rl) if rp == ATOM else (tb, rl + 2)
-                    # 左阈值：+/- 为 1（恒免括号），*/ 为 2，^ 为 4（只有叶子免括号）
-                    # 右阈值：+/- 为 2，*/^ 为 3（^ 右结合，故同优先级免括号）
-                    # 加法：交换同值，只登记较短的一棵
-                    s = a + b
-                    lf = ll + b2l + 1
-                    lr = rl + a2l + 1
-                    if lf <= lr:
-                        consider(s, C_ADD, ta, b2n, lf)
-                    else:
-                        consider(s, C_ADD, tb, a2n, lr)
-                    # 乘法：同理
-                    s = a * b
-                    lf = a2l + b3l + 1
-                    lr = b2l + a3l + 1
-                    if lf <= lr:
-                        consider(s, C_MUL, a2n, b3n, lf)
-                    else:
-                        consider(s, C_MUL, b2n, a3n, lr)
-                    # 减法 / 除法 / 乘方：非交换，方向不能省
-                    consider(a - b, C_SUB, ta, b2n, ll + b2l + 1)
-                    if b != 0:
-                        consider(a / b, C_DIV, a2n, b3n, a2l + b3l + 1)
-                    try_pow(a, b, a4n, b3n, a4l, b3l)
-                    if not same:
-                        consider(b - a, C_SUB, tb, a2n, rl + a2l + 1)
-                        if a != 0:
-                            consider(b / a, C_DIV, b2n, a3n, b2l + a3l + 1)
-                        try_pow(b, a, b4n, a3n, b4l, a3l)
+            # 切块数与 --jobs 无关：任务顺序固定 → 合并顺序固定 → 节点 id 固定
+            step = max(256, -(-len(B) // CHUNKS_PER_SPLIT))
+            for start in range(0, len(B), step):
+                tasks.append((A, B[start:start + step], i == j) + cfg)
 
+        # 3) 回收各块结果：先过滤“更小层已表示”（seen 有百万级，不往子进程搬），
+        #    再按全序键合并出该层的最短式与阈值备选。
+        merged: dict = {}
+        # 用 map 而不是 imap 收结果：实测 n=11 下 imap 要 489s、map 约 300s ——
+        # 父进程的合并本就是串行的，让它跟 worker 抢那几个核只会拉长关键路径。
+        # 也不在合并途中 store.clear()：把每块字典当场释放看着省内存，
+        # 实测却让 n=11 从 298s 涨到 432s（几千万次对象解构全落在关键路径上）。
+        t_a = time.time()
+        results = self._run_tasks(tasks)
+        t_b = time.time()
+        t_merge = 0.0
+        for store, counts in results:
+            s1 = time.time()
+            skips["limit"] += counts[0]
+            skips["exp"] += counts[1]
+            skips["pow"] += counts[2]
+            skips["bits"] += counts[3]
+            for v, rec in store.items():
+                if not keep_all and v in seen:
+                    continue          # 对任何 λ₂ 值与最短式都无影响
+                other = merged.get(v)
+                if other is None:
+                    # 首个块整条收下；后续块再逐槽合并，省掉重复的字典定位
+                    merged[v] = rec
+                else:
+                    for tr in rec:
+                        if tr is not None:
+                            _offer_rec(other, tr)
+            if prof:
+                t_merge += time.time() - s1
+        t_c = time.time()
+
+        # 4) 写入节点表。
+        layer: dict = {}
+        fronts: dict = {}
+        # 不用排序：merged 的插入顺序已由“固定任务顺序 + 块内确定性”保证规范，
+        # 省掉百万级 Fraction 的排序（n=11 实测这一步就值 36 秒）。
+        for v in merged:
+            best, t2, t3 = merged[v]
+            node = add_node(best[0], best[1], best[2])
+            layer[v] = node
+            a2 = a3 = -1
+            if t2 is not None and t2 != best:
+                a2 = add_node(t2[0], t2[1], t2[2])
+            if t3 is not None and t3 != best:
+                a3 = add_node(t3[0], t3[1], t3[2])
+            if a2 >= 0 or a3 >= 0:
+                fronts[v] = [a2, a3]
+        if keep_all or lit_val not in seen:
+            # 字面量的渲染长度 = n，是该值在该层的长度下限且根优先级最高，
+            # 对自身值永远最优，可以直接覆盖合并结果。
+            layer[lit_val] = lit
+            fronts.pop(lit_val, None)
         self._store_layer(n, layer, fronts)
+        if prof:
+            print(f"    [计时 n={n}] 并行枚举 {t_b - t_a:.2f}s | 合并 {t_merge:.2f}s"
+                  f" | 落表 {time.time() - t_c:.2f}s"
+                  f" | |S_{{{n}}}\\|={len(layer)} 任务={len(tasks)}", file=sys.stderr)
+
+    def _run_tasks(self, tasks: list):
+        """按 --jobs 分派任务；进程池建不出来时安静退回单线程。"""
+        if self.jobs <= 1 or len(tasks) <= 1:
+            return [_combine_chunk(t) for t in tasks]
+        pool = self._pool()
+        if pool is None:
+            return [_combine_chunk(t) for t in tasks]
+        return pool.map(_combine_chunk, tasks, chunksize=1)
+
+    def _pool(self):
+        """惰性建进程池并跨层复用（Windows 是 spawn，每层重建要付好几秒）。"""
+        if self._pool_obj is None and not self._pool_failed:
+            try:
+                from multiprocessing import Pool
+                obj = Pool(self.jobs)
+                try:
+                    # 只建池不算数：有些环境（命名管道被禁、无 /dev/shm）池能建起来，
+                    # 但一提交任务就永久阻塞。先做一次带超时的握手，再收下这个池。
+                    obj.map_async(_warmup, [(1,)]).get(timeout=self.pool_startup_timeout)
+                except Exception:
+                    obj.terminate()
+                    obj.join()
+                    raise
+                self._pool_obj = obj
+            except Exception as exc:            # 退回单线程，结果不受影响
+                if not self.quiet:
+                    print(f"  [并行] 进程池不可用（{type(exc).__name__}: {exc}），退回单线程",
+                          file=sys.stderr)
+                self._pool_failed = True
+                self.jobs = 1
+        return self._pool_obj
+
+    def close(self) -> None:
+        """释放进程池。父进程退出时 multiprocessing 会自动收尾，这里只是显式一点。"""
+        obj, self._pool_obj = self._pool_obj, None
+        if obj is not None:
+            try:
+                obj.terminate()
+                obj.join()
+            except Exception:
+                pass
 
     # ---------- 查询 ----------
 
@@ -737,8 +898,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="目标数（默认 11；支持整数、分数如 3/2、负分数如 -5/4、小数）")
     ap.add_argument("y", nargs="?", type=parse_number, help="区间右端（可选，打印区间表）")
     ap.add_argument("--max-n", type=int, default=7,
-                    help="搜索的 2 的个数上限（默认 7；实测 n=8 约 0.8 秒，"
-                         "n=9 约 8 秒，n=10 约 70 秒 / 430 MiB）")
+                    help="搜索的 2 的个数上限（默认 7；实测单线程 n=8 约 1.2 秒，"
+                         "n=9 约 13 秒，n=10 约 92 秒 / 1 GiB；配合 --jobs 可减半）")
     ap.add_argument("--limit", type=int, default=10**6,
                     help="约束模型下中间结果绝对值上限（默认 1000000；0 表示不限；"
                          "拼接字面量不受限）")
@@ -755,6 +916,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="枚举后逐值复核求值、2 的个数与长度预测")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出（仅单值模式）")
     ap.add_argument("--quiet", action="store_true", help="不打印逐层进度")
+    ap.add_argument("--jobs", type=int, default=1, metavar="K",
+                    help="用 K 个进程并行构造每一层（各拆分互相独立，λ₂ 与表达式与"
+                         "单线程一致）；0 表示用满 CPU，超过 CPU 数会被收敛")
     ap.add_argument("--no-cache", action="store_true", help="不使用磁盘缓存")
     ap.add_argument("--cache-dir", metavar="DIR",
                     help="缓存目录（默认系统临时目录，或环境变量 LAMBDA2_CACHE_DIR）")
@@ -788,6 +952,12 @@ def main(argv=None) -> None:
         print(f"已清除 {Solver.clear_cache(args.cache_dir)} 个缓存文件。")
         return
 
+    cpus = os.cpu_count() or 1
+    jobs = cpus if args.jobs <= 0 else max(1, int(args.jobs))
+    if jobs > cpus:
+        jobs = cpus
+        if not args.quiet:
+            print(f"  [并行] --jobs 超出可用 CPU，收敛到 {cpus}", file=sys.stderr)
     try:
         # CLI 里 0 约定为“不限”（与 API 的 None 对齐；API 层面 0 仍是字面 0）
         solver = Solver(max_n=args.max_n,
@@ -796,7 +966,7 @@ def main(argv=None) -> None:
                         use_cache=not args.no_cache,
                         exact=args.exact, max_bits=args.max_bits,
                         keep_all=args.keep_all, quiet=args.quiet,
-                        cache_dir=args.cache_dir)
+                        cache_dir=args.cache_dir, jobs=jobs)
     except ValueError as exc:
         ap.error(str(exc))
 

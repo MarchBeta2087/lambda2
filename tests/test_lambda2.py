@@ -16,6 +16,7 @@ import random
 import shutil
 import sys
 import unittest
+import time
 from contextlib import redirect_stderr, redirect_stdout
 from fractions import Fraction
 
@@ -445,6 +446,91 @@ class TestDeterminism(unittest.TestCase):
             self.assertEqual(list(a.layers[n].keys()), list(b.layers[n].keys()))
             self.assertEqual([a.expr(a.layers[n][v]) for v in a.layers[n]],
                              [b.expr(b.layers[n][v]) for v in b.layers[n]])
+
+
+class _StubAsync:
+    """`.get(timeout)` 的语义是：等待超过 timeout 就抛 TimeoutError。"""
+
+    blocking = 0.05
+
+    def get(self, timeout=None):
+        time.sleep(min(self.blocking, timeout or self.blocking))
+        if timeout is not None and timeout < self.blocking:
+            raise TimeoutError("模拟：任务提交后无响应")
+        return [1]
+
+
+class _StubPool:
+    """能建池、但一提交任务就卡死的进程池替身。"""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def map_async(self, fn, iterable, chunksize=1):
+        return _StubAsync()
+
+    def terminate(self):
+        pass
+
+    def join(self):
+        pass
+
+
+class TestParallelJobs(unittest.TestCase):
+    """--jobs 只该改变用时，不该改变结果。"""
+
+    @slow
+    def test_jobs_matches_single_thread(self):
+        a = lambda2.Solver(max_n=7, use_cache=False, quiet=True, jobs=1)
+        b = lambda2.Solver(max_n=7, use_cache=False, quiet=True, jobs=4)
+        try:
+            self.assertGreater(b.jobs, 1, "进程池没建起来（环境禁用？），本用例失去意义")
+            for n in range(1, 8):
+                self.assertEqual(list(a.layers[n].keys()), list(b.layers[n].keys()),
+                                 f"n={n} 层内容或顺序不符")
+                for v in a.layers[n]:
+                    self.assertEqual(a.expr(a.layers[n][v]), b.expr(b.layers[n][v]),
+                                     f"n={n} 值 {v} 的表达式不符")
+            self.assertEqual(a.skips, b.skips, "护栏计数不符")
+            # 不断言节点 id 序列：分块顺序会改变“哪些候选被记为备选”，
+            # 那些被丢弃的备选节点占用的编号自然不同；层集合、表达式、
+            # 长度与护栏计数才是对外有意义的不变量（上面已逐项比对）。
+            self.assertEqual(len(a.layers[7]), len(b.layers[7]))
+            self.assertEqual([len(a.expr(a.layers[7][v])) for v in a.layers[7]],
+                             [len(b.expr(b.layers[7][v])) for v in b.layers[7]])
+        finally:
+            b.close()
+
+    def test_pool_failure_falls_back_to_serial(self):
+        s = lambda2.Solver(max_n=4, use_cache=False, quiet=True, jobs=2)
+        try:
+            self.assertEqual(s.depth, 4)
+            self.assertEqual(s.solve(Fraction(11))[0], 3)
+            if s.jobs == 1:                     # 池建不起来：必须安静退回单线程
+                self.assertTrue(s._pool_failed)
+        finally:
+            s.close()
+            s.close()                           # close 必须可重复调用
+
+    def test_warmup_timeout_guard_rejects_broken_pool(self):
+        """能建池但提交任务会卡死的环境，必须靠握手超时挡掉。"""
+        s = lambda2.Solver(max_n=3, use_cache=False, quiet=True, jobs=2,
+                           auto_build=False)
+        s.pool_startup_timeout = 0.001          # 故意让握手超时
+        real_pool = None
+        try:
+            import multiprocessing
+            real_pool = multiprocessing.Pool
+            multiprocessing.Pool = lambda *a, **k: _StubPool()
+            self.assertIsNone(s._pool())
+            self.assertTrue(s._pool_failed)
+            self.assertEqual(s.jobs, 1)
+            s.ensure(3)
+            self.assertEqual(s.depth, 3)        # 回退后照常算完
+        finally:
+            if real_pool is not None:
+                multiprocessing.Pool = real_pool
+            s.close()
 
 
 class TestDifferentialAgainstV1(unittest.TestCase):

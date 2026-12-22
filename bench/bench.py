@@ -97,13 +97,13 @@ MODES = {
 
 
 def bench_mode(mode: str, max_n: int, limit: int, exp_max: int,
-               max_bits, verify: bool, quiet: bool) -> dict:
+               max_bits, verify: bool, quiet: bool, jobs: int = 1) -> dict:
     kwargs = dict(MODES[mode])
     per_layer = []
     t_all = time.time()
     solver = lambda2.Solver(max_n=1, val_limit=limit, exp_max=exp_max,
                             max_bits=max_bits, use_cache=False, quiet=True,
-                            auto_build=False, **kwargs)
+                            auto_build=False, jobs=jobs, **kwargs)
     for n in range(1, max_n + 1):
         t0 = time.time()
         solver.deepen(n)
@@ -124,6 +124,7 @@ def bench_mode(mode: str, max_n: int, limit: int, exp_max: int,
     # build_seconds 只算枚举本身；total_seconds 还含 self_verify 等附加开销，
     # 与参考实现对比必须用前者，否则 --verify 会把“加速比”污染成假数字。
     return {"mode": mode, "total_seconds": round(time.time() - t_all, 2),
+            "jobs": jobs,
             "build_seconds": round(sum(r["seconds"] for r in per_layer), 2),
             "skips": dict(solver.skips), "layers": per_layer}
 
@@ -164,6 +165,7 @@ def main() -> None:
                     help="额外跑 v1.0.0 对拍（慢，建议 --max-n ≤ 8）")
     ap.add_argument("--ref-max-n", type=int, default=None, help="对拍深度（默认同 --max-n）")
     ap.add_argument("--verify", action="store_true", help="每层做 self_verify")
+    ap.add_argument("--jobs", type=int, default=1, help="并行进程数（测 --jobs 加速比）")
     ap.add_argument("--json", metavar="PATH", help="把结果写入 JSON 文件")
     ap.add_argument("--quiet", action="store_true", help="不打印逐层进度")
     args = ap.parse_args()
@@ -192,7 +194,7 @@ def main() -> None:
     for mode in modes:
         print(f"## {mode}（max_n={args.max_n}）")
         res = bench_mode(mode, args.max_n, args.limit, args.exp_max,
-                         args.max_bits, args.verify, args.quiet)
+                         args.max_bits, args.verify, args.quiet, args.jobs)
         results["modes"][mode] = res
         print(f"   总耗时 {res['total_seconds']}s，护栏跳过 {res['skips']}\n")
         if ref is not None and mode == "keep-all":

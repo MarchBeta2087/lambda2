@@ -36,6 +36,7 @@ jobs:
           python lambda2.py --quiet --no-cache --self-verify 7
           python lambda2.py --quiet --no-cache --exact --max-n 6 2097152
           python lambda2.py --quiet --no-cache 0 12
+          python lambda2.py --quiet --no-cache --jobs 2 --max-n 8 2222222
           python lambda2.py --no-cache --clear-cache
 
   deep:

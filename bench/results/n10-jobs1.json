@@ -1,0 +1,114 @@
+{
+  "version": "1.1.0",
+  "python": "3.13.7",
+  "platform": "Windows-11-10.0.26100-SP0",
+  "limit": 1000000,
+  "exp_max": 20,
+  "max_bits": null,
+  "modes": {
+    "default": {
+      "mode": "default",
+      "total_seconds": 91.69,
+      "jobs": 1,
+      "build_seconds": 91.68,
+      "skips": {
+        "limit": 155117,
+        "exp": 380053,
+        "pow": 75341,
+        "bits": 0
+      },
+      "layers": [
+        {
+          "n": 1,
+          "size": 1,
+          "nodes": 1,
+          "seconds": 0.0,
+          "cumulative": 0.01,
+          "rss_mib": 25.1,
+          "peak_rss_mib": 25.7
+        },
+        {
+          "n": 2,
+          "size": 4,
+          "nodes": 6,
+          "seconds": 0.0,
+          "cumulative": 0.01,
+          "rss_mib": 25.1,
+          "peak_rss_mib": 25.7
+        },
+        {
+          "n": 3,
+          "size": 15,
+          "nodes": 22,
+          "seconds": 0.0,
+          "cumulative": 0.01,
+          "rss_mib": 25.1,
+          "peak_rss_mib": 25.7
+        },
+        {
+          "n": 4,
+          "size": 70,
+          "nodes": 105,
+          "seconds": 0.001,
+          "cumulative": 0.01,
+          "rss_mib": 25.1,
+          "peak_rss_mib": 25.7
+        },
+        {
+          "n": 5,
+          "size": 325,
+          "nodes": 497,
+          "seconds": 0.004,
+          "cumulative": 0.02,
+          "rss_mib": 25.5,
+          "peak_rss_mib": 25.7
+        },
+        {
+          "n": 6,
+          "size": 1542,
+          "nodes": 2365,
+          "seconds": 0.024,
+          "cumulative": 0.04,
+          "rss_mib": 27.0,
+          "peak_rss_mib": 27.0
+        },
+        {
+          "n": 7,
+          "size": 7486,
+          "nodes": 11417,
+          "seconds": 0.141,
+          "cumulative": 0.18,
+          "rss_mib": 33.4,
+          "peak_rss_mib": 34.2
+        },
+        {
+          "n": 8,
+          "size": 38068,
+          "nodes": 57970,
+          "seconds": 0.987,
+          "cumulative": 1.17,
+          "rss_mib": 61.3,
+          "peak_rss_mib": 68.3
+        },
+        {
+          "n": 9,
+          "size": 198527,
+          "nodes": 300105,
+          "seconds": 11.513,
+          "cumulative": 12.68,
+          "rss_mib": 199.0,
+          "peak_rss_mib": 232.7
+        },
+        {
+          "n": 10,
+          "size": 1058715,
+          "nodes": 1599419,
+          "seconds": 79.01,
+          "cumulative": 91.69,
+          "rss_mib": 997.0,
+          "peak_rss_mib": 1166.9
+        }
+      ]
+    }
+  }
+}
