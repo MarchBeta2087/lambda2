@@ -31,6 +31,7 @@ from reference_v1 import ReferenceSolver         # noqa: E402
 
 
 def main() -> int:
+    lambda2._force_utf8()          # 必须在建解析器之前：--help 也要打印中文
     ap = argparse.ArgumentParser(description="新实现 vs v1.0.0 逐值对拍")
     ap.add_argument("--max-n", type=int, default=6)
     ap.add_argument("--limit", type=int, default=10**9,

@@ -881,6 +881,17 @@ def parse_number(s: str) -> Fraction:
             f"无法解析数字: {s!r}（支持整数、分数如 3/2 或 -5/4、小数、负数）")
 
 
+# 非 UTF-8 的控制台/管道（英文 Windows 常见的 cp1252、cp437）在打印 λ₂、≤ 或中文
+# 提示时会直接 UnicodeEncodeError —— 明明算对了，却崩在输出上。统一把标准流强制成
+# UTF-8，实在装不下的字符降级为替换符，也不该让整个运行炸掉。
+def _force_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass          # 已被替换成 StringIO（测试里重定向）等情况，忽略即可
+
+
 # argparse 默认只把 "-7"、"-0.5" 认作负数位置参数，"-5/4" 会被当成选项而报错。
 # 放宽为“以 -数字 或 -.数字 开头即视为位置参数”（3.9–3.13 有效；万一失效，
 # 用户仍可用 `lambda2.py -- -5/4`）。
@@ -945,6 +956,7 @@ def _report_skips(solver: "Solver", exact: bool) -> None:
 
 
 def main(argv=None) -> None:
+    _force_utf8()
     ap = build_parser()
     args = ap.parse_args(argv)
 

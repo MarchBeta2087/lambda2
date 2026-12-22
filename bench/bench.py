@@ -154,6 +154,7 @@ def cross_check(mode_result: dict, ref_sizes: dict) -> list:
 
 
 def main() -> None:
+    lambda2._force_utf8()          # 必须在建解析器之前：--help 也要打印中文
     ap = argparse.ArgumentParser(description="lambda2 枚举性能基准")
     ap.add_argument("--max-n", type=int, default=8, help="被测深度（默认 8）")
     ap.add_argument("--modes", default="default,keep-all",

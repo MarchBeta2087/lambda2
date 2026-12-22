@@ -15,6 +15,7 @@ import os
 import random
 import shutil
 import sys
+import subprocess
 import unittest
 import time
 from contextlib import redirect_stderr, redirect_stdout
@@ -349,6 +350,33 @@ class TestCLI(unittest.TestCase):
         out, _ = self.cli(['--show-set', '2', '--no-cache', '--quiet'])
         self.assertIn('λ₂ 恰好等于 2', out)
         self.assertIn('22', out)
+
+    def test_cli_survives_non_utf8_console(self):
+        """英文 Windows 的控制台/管道常是 cp1252/cp437，打印 λ₂ 曾直接崩。
+
+        这里用最狠的 ascii 编码跑一遍真子进程：程序必须正常退出，
+        表达式（纯 ASCII）必须完整可见，哪怕中文变成替换符。
+        """
+        env = dict(os.environ, PYTHONIOENCODING="ascii", PYTHONUTF8="0")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "lambda2.py"),
+             "--quiet", "--no-cache", "--max-n", "4", "11"],
+            capture_output=True, text=True, encoding="ascii",
+            errors="replace", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("22/2", proc.stdout)
+
+    def test_json_survives_non_utf8_console(self):
+        env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "lambda2.py"),
+             "--quiet", "--no-cache", "--json", "--max-n", "4", "11"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        import json
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["expr"], "22/2")
 
 
 class TestCache(unittest.TestCase):

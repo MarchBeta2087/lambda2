@@ -15,6 +15,8 @@
 | `val_limit=0` / `exp_max=0` 被当成「不限」 | API 传 0 得到与意图完全相反的语义（falsy 陷阱） | API 层 `0` 是字面 0、`None` 才是不限；CLI 仍把 `0` 作为「不限」的便捷写法（见 `--help`） |
 | `--show-set` 排序绕道 `float()` | 大分数会 `OverflowError` | 直接按 `Fraction` 排序 |
 | 0 作乘方底数 | — | 0 的正次幂照常登记；`0^0` 与 0 的负幂拒绝 |
+| 非 UTF-8 控制台直接崩溃 | 英文 Windows（cp1252/cp437）下 `python lambda2.py 11` 抛 `UnicodeEncodeError: 'charmap' codec can't encode character '\u03bb'` —— 数算对了，崩在打印 `λ₂` 上；`bench/` 两个脚本同理 | 入口统一把 stdout/stderr 强制成 UTF-8（`errors="replace"`），并加了两条真子进程回归（`PYTHONIOENCODING=ascii/cp1252`），CI 的 Windows 任务正是靠这个才绿 |
+| CI 里 Python 3.9 装不上 | `ubuntu-latest` 已是 Ubuntu 26.04，setup-python 报 “version '3.9' ... not found” | 3.9 钉到 `ubuntu-22.04`，其余版本用最新镜像；矩阵改为显式 `include`，顺便把 9 个任务压到 6 个 |
 
 ### 性能
 
@@ -75,7 +77,7 @@ n=11 第一次能跑完**——v1.0.0 光 n=9 就要 24 秒。
   「并行枚举 / 合并 / 落表」分解。建池失败、或建池后提交任务无响应（禁命名管道的
   沙箱、无 `/dev/shm` 的容器）会在握手超时后安静退回单线程，结果不变。
 * `Solver(..., auto_build=False)` 与 `Solver.deepen(n)`：先建浅层、按需加深。
-* `tests/`（38 项：差分回归、括号规则反解、护栏、缓存、`--jobs` 与单线程逐字节一致）与 `bench/`（`bench.py` 计时、`compare_render.py` 逐值对拍）。
+* `tests/`（40 项：差分回归、括号规则反解、护栏、缓存、`--jobs` 与单线程逐字节一致、非 UTF-8 控制台）与 `bench/`（`bench.py` 计时、`compare_render.py` 逐值对拍）。
 
 ### 破坏性变更
 
