@@ -59,12 +59,12 @@ import time
 from array import array
 from fractions import Fraction
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CACHE_FORMAT = "2"      # 层结构新增 fronts；旧缓存自动作废，不会读到半套数据
 # 每层切成约这么多块：与 --jobs 无关，于是任务顺序、字典插入顺序、
 # 节点 id 分配都只取决于问题本身 —— 单线程与多进程得到逐字节一致的结果，
 # 也因此不需要为了“规范化顺序”再给百万级 Fraction 排序。
-CHUNKS_PER_SPLIT = 64
+CHUNKS_PER_SPLIT = 16
 # 环境变量开关：LAMBDA2_PROFILE=1 时打印每层「并行 / 合并 / 排序 / 落表」耗时分解
 PROFILING = os.environ.get("LAMBDA2_PROFILE") == "1"
 # 缓存头部的 sha256 摘要长度。用 .digest()（原始 32 字节）而不是
@@ -238,85 +238,100 @@ C_ADD, C_MUL, C_SUB, C_DIV, C_POW = (OP_CODE['+'], OP_CODE['*'], OP_CODE['-'],
 def _warmup(payload):
     """进程池握手任务：跑通一次才认定池可用（受限环境里 Pipe() 会直接抛错）。"""
     return payload
-P_ADD = OP_PREC[C_ADD]
-P_MUL = OP_PREC[C_MUL]
-P_SUB = OP_PREC[C_SUB]
-P_DIV = OP_PREC[C_DIV]
-P_POW = OP_PREC[C_POW]
 
 
-def _better(tr, other):
-    """tr 是否优于 other：先比长度，再比根优先级（高者父层少括号），最后比结构。
+REC_SLOTS = 12              # 每条记录 12 个整数槽
+ALT2 = 4                    # 备选槽起始下标：≥2 占 4..7，≥3 占 8..11
+ALT3 = 8
 
-    这是一个【全序】，关键就在于它不依赖“谁先到”：同层内怎么切块、几个进程跑、
-    以什么顺序回收，都得到同一棵树 —— `--jobs` 前后结果逐字节一致靠的就是它。
-    写成逐项短路而不是比较键元组，是为了不在热路径上分配元组。
+
+def _better4(c1, l1, r1, n1, c2, l2, r2, n2):
+    """候选 1 是否优于候选 2：先比长度，再比根优先级（高者父层少括号），最后比结构。
+
+    这是一个【全序】，不依赖“谁先到”：同层内怎么切块、几个进程跑、以什么顺序回收，
+    都得到同一棵树 —— `--jobs` 前后结果逐字节一致靠的就是它。
+    写成逐项短路、且直接收 4 个标量，是为了不在热路径上分配元组或键。
     """
-    if tr[3] != other[3]:
-        return tr[3] < other[3]
-    p = OP_PREC[tr[0]]
-    q = OP_PREC[other[0]]
-    if p != q:
-        return p > q
-    if tr[0] != other[0]:
-        return tr[0] < other[0]
-    if tr[1] != other[1]:
-        return tr[1] < other[1]
-    return tr[2] < other[2]
+    if n1 != n2:
+        return n1 < n2
+    p1 = OP_PREC[c1]
+    p2 = OP_PREC[c2]
+    if p1 != p2:
+        return p1 > p2
+    if c1 != c2:
+        return c1 < c2
+    if l1 != l2:
+        return l1 < l2
+    return r1 < r2
 
 
-def _offer_alt(rec, tr, t):
-    """把 tr 记入阈值 t（2 或 3）的备选槽；记录形如 [最短, ≥2 备选, ≥3 备选]。"""
-    if tr is rec[0] or tr == rec[0]:
-        return                          # 最短式自己满足阈值，无需备选
-    slot = t - 1                        # 阈值 2 -> 下标 1，阈值 3 -> 下标 2
-    cur = rec[slot]
-    if cur is None:
-        if tr[3] <= rec[0][3] + 1:      # 赢不了“最短式 + 一对括号”就别占地方
-            rec[slot] = tr
-    elif _better(tr, cur):
-        rec[slot] = tr
-
-
-def _offer_rec(rec, tr):
-    """把候选式合入已存在的记录 [最短, ≥2 备选, ≥3 备选]（省掉一次字典定位）。"""
-    best = rec[0]
-    if tr is best or tr == best:
+def _put_alt(rec, off, c, l, r, n):
+    """把候选记进 rec 的阈值备选槽 off（ALT2 / ALT3）。空槽用 LEAF(0) 作哨兵，
+    而真实候选永远是运算符节点（code ≥ 1），所以 0 不会被误认成有效候选。"""
+    cur = rec[off]
+    if cur == LEAF:
+        if n <= rec[3] + 1:             # 赢不了“最短式 + 一对括号”就别占地方
+            rec[off] = c
+            rec[off + 1] = l
+            rec[off + 2] = r
+            rec[off + 3] = n
         return
-    if tr[3] > best[3] + 1:
+    if cur == c and rec[off + 1] == l and rec[off + 2] == r:
+        return                          # 同一棵树
+    if _better4(c, l, r, n, cur, rec[off + 1], rec[off + 2], rec[off + 3]):
+        rec[off] = c
+        rec[off + 1] = l
+        rec[off + 2] = r
+        rec[off + 3] = n
+
+
+def _offer_rec(rec, c, l, r, n):
+    """把候选式 (运算符, 左节点, 右节点, 渲染长度) 就地并入一条 12 槽记录。
+
+    记录布局：[0..3] 最短式、[4..7] 根优先级 ≥2 中最短、[8..11] ≥3 中最短。
+    后两个槽是给父层省括号用的：子树放在 `*`/`/` 左边需要 ≥2、放在右边需要 ≥3。
+    """
+    if n > rec[3] + 1:
         return                          # 既当不上最短，也当不上免括号的备选
-    if _better(tr, best):
-        rec[0] = tr
-        old_p = OP_PREC[best[0]]
-        if old_p >= 2:
+    if rec[0] == c and rec[1] == l and rec[2] == r:
+        return                          # 同一棵树
+    if _better4(c, l, r, n, rec[0], rec[1], rec[2], rec[3]):
+        oc, ol, orr, on = rec[0], rec[1], rec[2], rec[3]
+        rec[0], rec[1], rec[2], rec[3] = c, l, r, n
+        op = OP_PREC[oc]
+        if op >= 2:
             # 退位的旧最短常常是某个阈值类里唯一的候选，不记下来父层就要多一对括号
-            _offer_alt(rec, best, 2)
-            if old_p >= 3:
-                _offer_alt(rec, best, 3)
-    p = OP_PREC[tr[0]]
-    if p >= 2:
-        _offer_alt(rec, tr, 2)
+            _put_alt(rec, ALT2, oc, ol, orr, on)
+            if op >= 3:
+                _put_alt(rec, ALT3, oc, ol, orr, on)
+    p = OP_PREC[c]
+    if p >= 2 and not (c == rec[0] and l == rec[1] and r == rec[2]):
+        _put_alt(rec, ALT2, c, l, r, n)
         if p >= 3:
-            _offer_alt(rec, tr, 3)
+            _put_alt(rec, ALT3, c, l, r, n)
 
 
-def _offer(store, v, tr):
-    """把候选式 tr=(类型码, 左节点, 右节点, 渲染长度) 记入 {值: [最短, ≥2 备选, ≥3 备选]}。"""
+def _offer(store, v, c, l, r, n):
+    """新值直接建 12 槽记录；已有记录就地合并。"""
     rec = store.get(v)
     if rec is None:
-        store[v] = [tr, None, None]
-        return
-    _offer_rec(rec, tr)
+        store[v] = [c, l, r, n, LEAF, 0, 0, 0, LEAF, 0, 0, 0]
+    else:
+        _offer_rec(rec, c, l, r, n)
 
 
 def _combine_chunk(task):
-    """枚举 A × B 的一个切片，返回 (块内择优表, 护栏跳过计数)。
+    """枚举 A × B 的一个切片，返回 ((值列表, 12 槽整数数组), 计数)。
 
     模块级函数，所以能被进程池 pickle。`--limit` / `--max-bits` 在这里过滤掉，
     免得把注定丢弃的值跨进程搬回去；“更小层已表示”的判断留在父进程
     （seen 集合有百万级，不值得每个任务复制一份）。
+
+    回传刻意做成「值列表 + 一条定宽 int 数组」而不是嵌套 dict：几百万元组对象
+    的 pickle/unpickle 全落在父进程的关键路径上（实测 IPC 13.7s → 5.9s）。
     """
     A, B, same, lim, vbits, exp_cap, pow_bits = task
+    t_start = time.perf_counter()
     store: dict = {}
     n_lim = n_bits = n_exp = n_pow = 0
     offer = _offer
@@ -367,19 +382,25 @@ def _combine_chunk(task):
             if ok(s):
                 lf = ll + b2l + 1
                 lr = rl + a2l + 1
-                offer(store, s, (C_ADD, ta, b2n, lf) if lf <= lr else (C_ADD, tb, a2n, lr))
+                if lf <= lr:
+                    offer(store, s, C_ADD, ta, b2n, lf)
+                else:
+                    offer(store, s, C_ADD, tb, a2n, lr)
             s = a * b
             if ok(s):
                 lf = a2l + b3l + 1
                 lr = b2l + a3l + 1
-                offer(store, s, (C_MUL, a2n, b3n, lf) if lf <= lr else (C_MUL, b2n, a3n, lr))
+                if lf <= lr:
+                    offer(store, s, C_MUL, a2n, b3n, lf)
+                else:
+                    offer(store, s, C_MUL, b2n, a3n, lr)
             s = a - b
             if ok(s):
-                offer(store, s, (C_SUB, ta, b2n, ll + b2l + 1))
+                offer(store, s, C_SUB, ta, b2n, ll + b2l + 1)
             if b != 0:
                 s = a / b
                 if ok(s):
-                    offer(store, s, (C_DIV, a2n, b3n, a2l + b3l + 1))
+                    offer(store, s, C_DIV, a2n, b3n, a2l + b3l + 1)
             if b.denominator == 1:
                 e = b.numerator
                 if exp_cap is not None and (e > exp_cap or -e > exp_cap):
@@ -392,15 +413,15 @@ def _combine_chunk(task):
                     else:
                         s = a ** e
                         if ok(s):
-                            offer(store, s, (C_POW, a4n, b3n, a4l + b3l + 1))
+                            offer(store, s, C_POW, a4n, b3n, a4l + b3l + 1)
             if not same:
                 s = b - a
                 if ok(s):
-                    offer(store, s, (C_SUB, tb, a2n, rl + a2l + 1))
+                    offer(store, s, C_SUB, tb, a2n, rl + a2l + 1)
                 if a != 0:
                     s = b / a
                     if ok(s):
-                        offer(store, s, (C_DIV, b2n, a3n, b2l + a3l + 1))
+                        offer(store, s, C_DIV, b2n, a3n, b2l + a3l + 1)
                 if a.denominator == 1:
                     e = a.numerator
                     if exp_cap is not None and (e > exp_cap or -e > exp_cap):
@@ -413,8 +434,15 @@ def _combine_chunk(task):
                         else:
                             s = b ** e
                             if ok(s):
-                                offer(store, s, (C_POW, b4n, a3n, b4l + a3l + 1))
-    return store, (n_lim, n_exp, n_pow, n_bits)
+                                offer(store, s, C_POW, b4n, a3n, b4l + a3l + 1)
+    # 列式打包：值列表 + 一条 int 数组。跨进程搬运时，几百万元组的解嵌套
+    # 是父进程的主要开销（实测 n=10 的 IPC 占 13.7s、合并 11.3s），
+    # 而 array 的 pickle 是一段裸字节，打包在 worker 里做 —— 那是并行的。
+    keys = list(store)
+    flat = array('i')
+    for rec in store.values():
+        flat.extend(rec)
+    return (keys, flat), (n_lim, n_exp, n_pow, n_bits, time.perf_counter() - t_start)
 
 
 # ---------------------------------------------------------------------------
@@ -718,23 +746,38 @@ class Solver:
         results = self._run_tasks(tasks)
         t_b = time.time()
         t_merge = 0.0
+        n_rec = n_adopt = n_offer = 0
+        worker_seconds = 0.0
+        nodes_before = len(pool)
         for store, counts in results:
             s1 = time.time()
+            worker_seconds += counts[4]
+            keys, flat = store
+            n_rec += len(keys)
             skips["limit"] += counts[0]
             skips["exp"] += counts[1]
             skips["pow"] += counts[2]
             skips["bits"] += counts[3]
-            for v, rec in store.items():
+            off = 0
+            for v in keys:
+                rec = flat[off:off + REC_SLOTS]     # C 级整块拷贝：逐个下标读反而更慢
+                off += REC_SLOTS
                 if not keep_all and v in seen:
                     continue          # 对任何 λ₂ 值与最短式都无影响
                 other = merged.get(v)
                 if other is None:
                     # 首个块整条收下；后续块再逐槽合并，省掉重复的字典定位
                     merged[v] = rec
+                    n_adopt += 1
                 else:
-                    for tr in rec:
-                        if tr is not None:
-                            _offer_rec(other, tr)
+                    n_offer += 1
+                    _offer_rec(other, rec[0], rec[1], rec[2], rec[3])
+                    if rec[ALT2] != LEAF:
+                        _offer_rec(other, rec[ALT2], rec[ALT2 + 1],
+                                   rec[ALT2 + 2], rec[ALT2 + 3])
+                    if rec[ALT3] != LEAF:
+                        _offer_rec(other, rec[ALT3], rec[ALT3 + 1],
+                                   rec[ALT3 + 2], rec[ALT3 + 3])
             if prof:
                 t_merge += time.time() - s1
         t_c = time.time()
@@ -744,15 +787,14 @@ class Solver:
         fronts: dict = {}
         # 不用排序：merged 的插入顺序已由“固定任务顺序 + 块内确定性”保证规范，
         # 省掉百万级 Fraction 的排序（n=11 实测这一步就值 36 秒）。
-        for v in merged:
-            best, t2, t3 = merged[v]
-            node = add_node(best[0], best[1], best[2])
+        for v, rec in merged.items():
+            node = add_node(rec[0], rec[1], rec[2])
             layer[v] = node
             a2 = a3 = -1
-            if t2 is not None and t2 != best:
-                a2 = add_node(t2[0], t2[1], t2[2])
-            if t3 is not None and t3 != best:
-                a3 = add_node(t3[0], t3[1], t3[2])
+            if rec[ALT2] != LEAF:
+                a2 = add_node(rec[ALT2], rec[ALT2 + 1], rec[ALT2 + 2])
+            if rec[ALT3] != LEAF:
+                a3 = add_node(rec[ALT3], rec[ALT3 + 1], rec[ALT3 + 2])
             if a2 >= 0 or a3 >= 0:
                 fronts[v] = [a2, a3]
         if keep_all or lit_val not in seen:
@@ -762,9 +804,13 @@ class Solver:
             fronts.pop(lit_val, None)
         self._store_layer(n, layer, fronts)
         if prof:
+            ipc = (t_b - t_a) - worker_seconds / max(1, self.jobs)
             print(f"    [计时 n={n}] 并行枚举 {t_b - t_a:.2f}s | 合并 {t_merge:.2f}s"
                   f" | 落表 {time.time() - t_c:.2f}s"
-                  f" | |S_{{{n}}}\\|={len(layer)} 任务={len(tasks)}", file=sys.stderr)
+                  f" | |S_{{{n}}}\\|={len(layer)} 任务={len(tasks)}\n"
+                  f"        worker 累计 {worker_seconds:.1f}s（扣除后 IPC/调度 ≈ {ipc:.1f}s）"
+                  f"，记录 {n_rec:,}｜直收 {n_adopt:,}｜二次合并 {n_offer:,}"
+                  f"｜新节点 {len(pool) - nodes_before:,}", file=sys.stderr)
 
     def _run_tasks(self, tasks: list):
         """按 --jobs 分派任务；进程池建不出来时安静退回单线程。"""

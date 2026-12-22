@@ -8,9 +8,9 @@
   "modes": {
     "default": {
       "mode": "default",
-      "total_seconds": 383.14,
+      "total_seconds": 325.99,
       "jobs": 16,
-      "build_seconds": 383.13,
+      "build_seconds": 325.99,
       "skips": {
         "limit": 804592,
         "exp": 1870614,
@@ -23,7 +23,7 @@
           "size": 1,
           "nodes": 1,
           "seconds": 0.0,
-          "cumulative": 0.0,
+          "cumulative": 0.01,
           "rss_mib": 25.2,
           "peak_rss_mib": 25.8
         },
@@ -49,73 +49,73 @@
           "n": 4,
           "size": 70,
           "nodes": 105,
-          "seconds": 0.349,
-          "cumulative": 0.35,
-          "rss_mib": 29.0,
-          "peak_rss_mib": 30.2
+          "seconds": 0.311,
+          "cumulative": 0.32,
+          "rss_mib": 29.3,
+          "peak_rss_mib": 30.0
         },
         {
           "n": 5,
           "size": 325,
           "nodes": 497,
-          "seconds": 0.015,
-          "cumulative": 0.37,
-          "rss_mib": 29.1,
-          "peak_rss_mib": 30.2
+          "seconds": 0.016,
+          "cumulative": 0.33,
+          "rss_mib": 29.4,
+          "peak_rss_mib": 30.0
         },
         {
           "n": 6,
           "size": 1542,
           "nodes": 2365,
-          "seconds": 0.034,
-          "cumulative": 0.4,
-          "rss_mib": 30.5,
-          "peak_rss_mib": 30.5
+          "seconds": 0.037,
+          "cumulative": 0.37,
+          "rss_mib": 29.9,
+          "peak_rss_mib": 30.2
         },
         {
           "n": 7,
           "size": 7486,
           "nodes": 11417,
           "seconds": 0.109,
-          "cumulative": 0.51,
-          "rss_mib": 37.6,
-          "peak_rss_mib": 38.6
+          "cumulative": 0.48,
+          "rss_mib": 34.7,
+          "peak_rss_mib": 36.2
         },
         {
           "n": 8,
           "size": 38068,
-          "nodes": 57970,
-          "seconds": 0.737,
-          "cumulative": 1.25,
-          "rss_mib": 68.9,
-          "peak_rss_mib": 76.4
+          "nodes": 57972,
+          "seconds": 0.608,
+          "cumulative": 1.09,
+          "rss_mib": 54.6,
+          "peak_rss_mib": 62.8
         },
         {
           "n": 9,
           "size": 198527,
           "nodes": 300105,
-          "seconds": 5.376,
-          "cumulative": 6.63,
-          "rss_mib": 229.7,
-          "peak_rss_mib": 264.0
+          "seconds": 7.508,
+          "cumulative": 8.6,
+          "rss_mib": 133.3,
+          "peak_rss_mib": 187.8
         },
         {
           "n": 10,
           "size": 1058715,
-          "nodes": 1599419,
-          "seconds": 37.982,
-          "cumulative": 44.61,
-          "rss_mib": 1155.3,
-          "peak_rss_mib": 1330.1
+          "nodes": 1599406,
+          "seconds": 51.426,
+          "cumulative": 60.02,
+          "rss_mib": 553.7,
+          "peak_rss_mib": 892.3
         },
         {
           "n": 11,
           "size": 5745306,
-          "nodes": 8647675,
-          "seconds": 338.527,
-          "cumulative": 383.14,
-          "rss_mib": 6219.1,
-          "peak_rss_mib": 7176.3
+          "nodes": 8647572,
+          "seconds": 265.97,
+          "cumulative": 325.99,
+          "rss_mib": 2811.5,
+          "peak_rss_mib": 4780.5
         }
       ]
     }
