@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: 测试 ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest 已是 Ubuntu 26.04，setup-python 在那里装不到 3.9；
+        # 3.9 钉在 ubuntu-22.04 上测，其余用最新镜像。
+        # 不跑 macOS：Free 计划基本拿不到 macOS runner（任务会一直 pending），
+        # 而本项目是纯标准库单文件，macOS 与 Linux 的代码路径没有差异。
+        include:
+          - {os: ubuntu-22.04, python-version: "3.9"}
+          - {os: ubuntu-latest, python-version: "3.11"}
+          - {os: ubuntu-latest, python-version: "3.13"}
+          - {os: windows-latest, python-version: "3.11"}
+          - {os: windows-latest, python-version: "3.13"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 快测试（unittest，零依赖）
+        run: python -m unittest discover -s tests -v
+      - name: 差分回归（与冻结的 v1.0.0 对拍）
+        env:
+          LAMBDA2_SLOW: "1"
+        run: python -m unittest discover -s tests -v
+      - name: 渲染不劣化对拍（有值变长即失败）
+        run: python bench/compare_render.py --max-n 6
+      - name: CLI 冒烟
+        run: |
+          python lambda2.py --version
+          python lambda2.py --quiet --no-cache 11
+          python lambda2.py --quiet --no-cache -5/4
+          python lambda2.py --quiet --no-cache --self-verify 7
+          python lambda2.py --quiet --no-cache --exact --max-n 6 2097152
+          python lambda2.py --quiet --no-cache 0 12
+          python lambda2.py --quiet --no-cache --jobs 2 --max-n 8 2222222
+          python lambda2.py --no-cache --clear-cache
+
+  deep:
+    name: 深度回归 n=8 + 基准
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: n=8 全量对拍
+        env:
+          LAMBDA2_SLOW: "1"
+          LAMBDA2_VERY_SLOW: "1"
+        run: python -m unittest discover -s tests -v
+      - name: 基准摘要
+        run: python bench/bench.py --max-n 9 --modes default,keep-all --reference --ref-max-n 9
