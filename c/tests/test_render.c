@@ -67,13 +67,13 @@ static void p_pow(bigfrac_ty *out, psr_ty *p)
         p_pow(&e, p); /* 右结合 */
         /* 指数必须是整数 */
         if (!(e.den.len == 1 && e.den.limbs[0] == 1)) { fprintf(stderr, "parse: non-integer exponent\n"); exit(1); }
-        long long ev = 0;
+        int64_t ev = 0;
         bigint_bin_to_i64(&e.num, &ev);
         /* base^ev */
         bigint_bin_ty n, d;
         bigint_bin_init(&n);
         bigint_bin_init(&d);
-        unsigned long long m = ev < 0 ? (unsigned long long)(-(ev + 1)) + 1ULL : (unsigned long long)ev;
+        uint64_t m = ev < 0 ? (uint64_t)(-(ev + 1)) + 1U : (uint64_t)ev;
         if (ev < 0) {
             bigint_bin_pow(&n, &base.den, m);
             bigint_bin_pow(&d, &base.num, m);
