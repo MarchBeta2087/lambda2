@@ -3,6 +3,25 @@
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 `λ₂` 的数学定义从未改变，改的是**怎么搜**与**怎么声称最优**。
 
+## Unreleased
+
+### 新增：C 版求解器（`c/`，lambda2c 0.1.0）
+
+* 纯 C11 + [numextend](https://github.com/MarchBeta2087/numextend) v1.8.1
+  （git 子模块 `vendor/numextend`，`--store` 之外全走 `bigfrac` 既约有理数）。
+* 与 Python v1.2.0 **逐字节等价**：`--show-set n≤9`（默认/keep-all/exact 三种
+  模型）、单值、区间表、`--json`、`--self-verify`、护栏计数、中文提示语全部
+  对拍通过；`|S₁₁| = 5 745 306` 复现。
+* `--jobs` 从多进程改为线程：每任务独占局部 store、按固定任务序串行合并，
+  `--jobs 1/4/全部` 输出逐字节一致（沿用 1.2.0 的确定性契约）。
+* 层存储三选一（`--store open|chain|sorted`），三者结果同样逐字节一致。
+* 缓存改为自研二进制格式（参数指纹与 Python 的 canonical JSON + sha256 同源），
+  冷/热/增量续算三条路径指纹一致。
+* CMake 双工具链（MSVC/MinGW/gcc）零警告，`ctest` 5 项：单元断言、独立
+  递归下降解析器反向验证、随机树 fuzz、缓存往返、与 Python 的差分对拍。
+* 实测（16 核，同机对比）：n=9 建表 12.7s → **4.5s 单线程 / 2.1s 多线程**；
+  n=10 峰值内存 997 MiB → **474 MiB**；n=11 326s/4.7GiB → **81.4s/2.6GiB**。
+
 ## 1.2.0 — 2026-12-22
 
 ### 性能（把并行的瓶颈从「搬运」上挪开）

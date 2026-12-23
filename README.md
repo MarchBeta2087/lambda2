@@ -36,6 +36,7 @@ lambda2 是一个**完全枚举**的求解器，用来计算 λ₂(x)：用 `+` 
 * 💾 **原子写缓存**：参数指纹进文件名，浅缓存能给深运行**增量续算**，`--clear-cache` 一键清理。
 * 🚀 **`--jobs` 多进程**：每层的各二叉拆分互相独立，天然可分片。列式载荷让并行收益到 **1.6–2.3×**，**n=11 可跑（326 s / 4.7 GiB）**，且结果与单线程逐字节一致（有测试专门钉住这一点）。
 * 📦 **零依赖**：单文件 `lambda2.py`，Python 3.9+；配 `tests/`（含与 v1.0.0 的差分回归）与 `bench/`。
+* 🧵 **C 版 `lambda2c`**（`c/`，实验入口）：C11 + [numextend](https://github.com/MarchBeta2087/numextend) 大数子模块，输出与 Python 版**逐字节等价**（show-set n≤9 三模型差分全绿、|S₁₁| 规模复现）。`--jobs` 改线程并行、`--store open|chain|sorted` 三后端任选；详见 [`c/README.md`](c/README.md)。
 
 ---
 
@@ -254,6 +255,8 @@ LAMBDA2_PROFILE=1 python bench/bench.py --max-n 11 --modes default --jobs 16  # 
 ```
 lambda2/
 ├── lambda2.py            # 主程序（单文件，零第三方依赖）
+├── c/                    # C 版 lambda2c（C11 + numextend 子模块）
+│   ├── src/  tests/  CMakeLists.txt
 ├── tests/
 │   ├── test_lambda2.py   # 35 项单元测试 + 差分回归
 │   └── reference_v1.py   # 冻结的 v1.0.0 实现，仅作 oracle，勿改
