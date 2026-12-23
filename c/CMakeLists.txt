@@ -36,6 +36,13 @@ add_library(l2_core STATIC
 target_include_directories(l2_core PUBLIC src)
 target_link_libraries(l2_core PUBLIC nex Threads::Threads)
 
+if(NOT WIN32)
+    # 严格 C11（C_EXTENSIONS OFF）下 glibc 需要显式开启 POSIX 声明
+    # （fileno/fsync/mkdir/opendir…）；MinGW/UCRT 无需。
+    # PUBLIC：lambda2c 与 tests 一并继承。
+    target_compile_definitions(l2_core PUBLIC _POSIX_C_SOURCE=200809L)
+endif()
+
 add_executable(lambda2c src/main.c)
 target_link_libraries(lambda2c PRIVATE l2_core)
 

@@ -70,12 +70,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: "MSVC", os: windows-latest, generator: "Visual Studio 17 2022"}
+          # MSVC 环境交给 msvc-dev-cmd 自动探测（镜像里的 VS 大版本会变），
+          # 生成器用 runner 自带的 Ninja，避免绑定具体 Visual Studio 版本号。
+          - {name: "MSVC", os: windows-latest, generator: "Ninja", msvc: true}
           - {name: "gcc", os: ubuntu-latest, generator: "Unix Makefiles"}
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive   # vendor/numextend
+      - name: 初始化 MSVC 环境
+        if: ${{ matrix.msvc }}
+        uses: ilammy/msvc-dev-cmd@v1
       - name: 配置
         run: cmake -S c -B build-c -G "${{ matrix.generator }}"
       - name: 构建

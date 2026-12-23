@@ -25,6 +25,23 @@
 #define L2_MKDIR(p) mkdir(p, 0777)
 #endif
 
+/* 递归建目录（对齐 Python os.makedirs(exist_ok=True)，尽力而为不报错） */
+static void mkdir_p(const char *path)
+{
+    char buf[4200];
+    size_t i = 0;
+    snprintf(buf, sizeof(buf), "%.*s", (int)sizeof(buf) - 1, path);
+    for (; buf[i]; i++) {
+        if ((buf[i] == '/' || buf[i] == '\\') && i > 0) {
+            char save = buf[i];
+            buf[i] = '\0';
+            L2_MKDIR(buf); /* EEXIST 忽略 */
+            buf[i] = save;
+        }
+    }
+    L2_MKDIR(buf);
+}
+
 #define MAX_CACHE_BYTES (400LL * 1024 * 1024)
 #define MAGIC 0x4C324331u /* "L2C1" */
 
@@ -212,6 +229,7 @@ void l2_cache_save(l2_solver_ty *s)
 
     char path[4200];
     l2_cache_path(s, base, path, sizeof(path));
+    mkdir_p(base); /* 目录不存在也要能落盘 */
     char tmp[4300];
     unsigned long tag = (unsigned long)time(NULL) * 65599u
                       + (unsigned long)(uintptr_t)path;
